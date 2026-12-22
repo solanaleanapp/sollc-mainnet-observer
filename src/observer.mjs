@@ -1,15 +1,19 @@
+import timers from 'node:timers/promises'
+import { GENESIS, MAX_HISTORY, isHash, isSlot } from './history.mjs'
+export { GENESIS, MAX_HISTORY, compareHistories } from './history.mjs'
+
 export const RPC = 'https://rpc.solanalean.app'
-export const GENESIS = '8v1BASPP7BPrjjbzCxoNKMzoo3JtLK14ErtbWcP8EKoQ'
 export const POLL_MS = 15_000
 
 const finalized = { commitment: 'finalized' }
 const blockOptions = {
   ...finalized, transactionDetails: 'none', rewards: false, maxSupportedTransactionVersion: 0
 }
-const isHash = value => typeof value === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(value)
-const isSlot = value => Number.isSafeInteger(value) && value >= 0
 const utc = () => new Date().toISOString()
 class Mismatch extends Error {}
+class Busy extends Error {
+  constructor() { super('RPC busy or rate limited (HTTP 429).') }
+}
 
 async function read(method, params, signal) {
   signal?.throwIfAborted()
@@ -20,6 +24,7 @@ async function read(method, params, signal) {
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout
   })
+  if (response.status === 429) throw new Busy()
   if (!response.ok) throw Error('RPC unavailable')
   // Read the original integer token, even above Number.MAX_SAFE_INTEGER.
   const data = JSON.parse(await response.text(), (name, value, context) => {
@@ -67,7 +72,7 @@ async function anchor(rpc, slot) {
 
   // A missing block can also mean incomplete history. Only a checked parent
   // link spanning the requested slot establishes a gap in this RPC's chain.
-  const end = Math.min(tip, slot + 31)
+  const end = Math.min(tip, slot + (MAX_HISTORY - 1))
   const available = await rpc('getBlocks', slot, end, finalized)
   if (!Array.isArray(available) || available.length > end - slot + 1 ||
       available.some((n, i) => !isSlot(n) || n < slot || n > end || (i > 0 && n <= available[i - 1]))) {
@@ -91,8 +96,6 @@ export async function inspectSlot(slot, signal) {
   }
 }
 
-export const MAX_HISTORY = 32
-
 function blockUtc(seconds) {
   if (seconds == null) return null
   if (!Number.isSafeInteger(seconds) || Math.abs(seconds) > 8_640_000_000_000) {
@@ -109,7 +112,16 @@ export async function blockHistory(count, { slot, signal } = {}) {
   if (slot !== undefined && (!isSlot(slot) || slot === 0)) {
     throw RangeError('Expected a positive, safe integer slot.')
   }
-  const rpc = (method, ...params) => read(method, params, signal)
+  // One long walk can use the public gateway's entire burst budget.
+  // Allow capacity to refill between headers, including the first parent.
+  let readHeader = false
+  const rpc = async (method, ...params) => {
+    if (method === 'getBlock') {
+      if (readHeader) await timers.setTimeout(450, undefined, { signal })
+      readHeader = true
+    }
+    return read(method, params, signal)
+  }
   const start = await anchor(rpc, slot)
   const links = []
   const seen = new Set()
@@ -195,7 +207,8 @@ export function startObserver(report) {
       }
       delay = backoff
       backoff = Math.min(backoff * 2, 120_000)
-      event = { type: 'retry', utc: utc(), message: 'RPC data unavailable.', retrySeconds: delay / 1000 }
+      const message = error instanceof Busy ? error.message : 'RPC data unavailable.'
+      event = { type: 'retry', utc: utc(), message, retrySeconds: delay / 1000 }
     }
     if (signal.aborted) return
     report(event)

@@ -55,6 +55,8 @@ node bin/sollc-observer.mjs --history 3 --slot 350 --json
 
 `--history N` follows 1 to 32 parent links, then prints them oldest first. The newest block defaults to the finalized tip. With `--slot`, the same bounded lookup as the single-slot command finds the block at or immediately after the request. A verified link must span any reported gap. At most N + 1 block headers are read, with an early stop at genesis.
 
+History reads wait 450 ms between headers to limit demand on the public RPC. A full 32-link query takes about 15 seconds plus network time. Reading two saved reports with `--compare` has no delay.
+
 For slot 350 the chart ends at 351. The parent is 349, so one slot was skipped.
 
 ```text
@@ -69,6 +71,53 @@ Each bar represents one second. The chart caps the bars at 20 and always prints 
 The JSON command emits one `history` event. Its `utc` records when the observer completed the query. Each link includes the two slots, heights, and hashes, along with `skippedSlots`, `blockTimeUtc`, `parentTimeUtc`, and `elapsedSeconds`. Missing times and affected intervals are `null`. The event includes `timeResolutionSeconds`, `requestedSlot`, `requestedLinks`, and `reachedGenesis`.
 
 If a required header is missing or a link fails its checks, the command exits with code 1 and prints no partial chart. The `halt` event on stderr distinguishes `unavailable` history from `inconsistent` evidence. Invalid arguments exit with code 2.
+
+## Compare two saved histories offline
+
+Have two observers seen the same blocks? Start with [two public Mainnet captures](examples/slot-350.jsonl) saved on 22 December 2026 at 16:46:57 UTC. Run this from a Unix shell or Windows Command Prompt.
+
+```sh
+node bin/sollc-observer.mjs --compare < examples/slot-350.jsonl
+```
+
+In PowerShell, pipe the records to the same command.
+
+```powershell
+Get-Content -LiteralPath examples/slot-350.jsonl | node bin/sollc-observer.mjs --compare
+```
+
+```text
+Reports agree for slots 348 through 351. Shared links: 2. Skipped slots: 1.
+```
+
+One capture ends at 351 and the other at 352. Within their shared range both show 348 → 349 → 351. Both show slot 350 inside a checked parent link. Agreement covers only that range.
+
+Use `--compare --json` to get a single machine-readable result. Supply exactly two nonempty UTF-8 lines, each a complete event from `--history N --json`. The CLI reads at most 64 KiB from standard input and performs no network or wallet operations in this mode.
+
+| Result | Exit | Interpretation |
+| --- | ---: | --- |
+| `agree` | 0 | At least one shared parent link. All overlapping headers and gaps agree. |
+| `conflict` | 1 | The first mismatch appears at `slot`. The reason is `blockhash`, `block-height` or `block-vs-gap`. |
+| `halt` with `invalid-input` | 2 | At least one event is unusable. Check stderr and capture the report again. |
+| `touching` | 3 | Only one matching boundary header. The captures have no shared link. |
+| `disjoint` | 3 | There is no shared slot. |
+
+A time estimate can be absent or change even when two reports describe the same block. `timeDifferences` lists such slots on matching ranges. The comparison includes the earliest recorded parent and checks heights, hashes and gaps. The first conflict is reported in increasing slot order. It examines at most 66 header positions even when the exported records cover an enormous gap.
+
+Both examples use the same RPC. Independent readers of one RPC can observe different responses over time, but two matching reports cannot establish consensus or authenticate their source. See the [capture procedure](OPERATIONS.md#compare-histories-from-two-runs) for operational use.
+
+### Using the library
+
+```js
+import { readFileSync } from 'node:fs'
+import { compareHistories } from './src/observer.mjs'
+
+const lines = readFileSync('examples/slot-350.jsonl', 'utf8').trim().split(/\r?\n/)
+const [left, right] = lines.map(line => JSON.parse(line))
+console.log(compareHistories(left, right))
+```
+
+The function returns a comparison or throws a `TypeError` on invalid input. Its caller handles input byte limits and JSON decoding. The [Lean 4 model](proof/README.md) covers the comparison algorithm on finite maps of validated headers. The JavaScript tests also compare all 14,400 ordered pairs of small example chains against a slot-by-slot implementation.
 
 ## What a live sample checks
 

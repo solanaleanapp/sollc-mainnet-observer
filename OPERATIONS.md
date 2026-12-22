@@ -4,10 +4,10 @@ The observer checks the consistency of the finalized view reported by one RPC en
 
 ## Start from a release
 
-Use Node.js 22 or newer. In a terminal with Git installed, start from the [v0.3.0 release](https://github.com/solanaleanapp/sollc-mainnet-observer/releases/tag/v0.3.0).
+Use Node.js 22 or newer. In a terminal with Git installed, start from the [v0.4.0 release](https://github.com/solanaleanapp/sollc-mainnet-observer/releases/tag/v0.4.0).
 
 ```sh
-git clone --depth 1 --branch v0.3.0 https://github.com/solanaleanapp/sollc-mainnet-observer.git
+git clone --depth 1 --branch v0.4.0 https://github.com/solanaleanapp/sollc-mainnet-observer.git
 cd sollc-mainnet-observer
 node --version
 node --test
@@ -28,6 +28,39 @@ The first query should return a block with `parentSlot` 349. The second should r
 
 The last command checks the current finalized tip and current vote accounts. For a current vote count, look at `current`. For the number of accounts with positive activated stake, look at `staked`. Neither count tells you the number of independent operators.
 
+## Compare histories from two runs
+
+For an offline first run, use the [included pair](examples/slot-350.jsonl). To collect two new histories from the public endpoint, choose overlapping windows. These commands use a temporary directory so that existing records are preserved.
+
+```sh
+folder="$(mktemp -d)" && (
+  set -e
+  node bin/sollc-observer.mjs --slot 350 --history 3 --json > "$folder/left.jsonl"
+  node bin/sollc-observer.mjs --slot 352 --history 3 --json > "$folder/right.jsonl"
+  cat "$folder/left.jsonl" "$folder/right.jsonl" | node bin/sollc-observer.mjs --compare --json
+)
+```
+
+In PowerShell, keep the records in memory. This also avoids text encoding differences between versions of PowerShell.
+
+```powershell
+$first = node bin/sollc-observer.mjs --slot 350 --history 3 --json
+if ($LASTEXITCODE -ne 0) { throw 'First history unavailable.' }
+$second = node bin/sollc-observer.mjs --slot 352 --history 3 --json
+if ($LASTEXITCODE -ne 0) { throw 'Second history unavailable.' }
+@($first, $second) | node bin/sollc-observer.mjs --compare --json
+$LASTEXITCODE
+```
+
+The two capture commands need RPC access. The last command reads only standard input. A collector may reuse historical exports from version 0.3.0. Keep the original events, their UTC observation times, and the observer version. When exchanging reports, use a trusted channel. The JSON itself is unsigned.
+
+* For `agree`, record the shared interval, link count and skipped slots. A timestamp discrepancy is reported separately. Avoid timing conclusions if the timestamps differ.
+* For `conflict`, preserve both originals before repeating a query. Check the first differing slot with `--slot` while history is available. A difference can come from the reports or the endpoint. The comparison cannot diagnose its cause.
+* For exit 2, inspect stderr. Use the original JSONL output and keep any logger timestamps, extra events and diagnostics out of the input. The two records together must fit in 64 KiB.
+* For exit 3, choose a closer pair of end slots or increase history length to include a shared link. If the network has pruned the relevant records, use two saved reports that cover the same period.
+
+A missing RPC response alone gives no evidence that a block was skipped. Only a recorded parent link spanning a slot establishes that the reporting source treats it as a gap. Do not use matching reports to authorize payments.
+
 ## Monitor and respond
 
 ```sh
@@ -42,6 +75,7 @@ The first poll starts immediately. After a successful poll, the next begins 15 s
 | `retry` with `retrySeconds: 15` | Leave the process running. It will wait 15, 30, 60, then up to 120 seconds between failed polls. A successful poll resets the delay. |
 | `halt` with `Mainnet genesis mismatch.` | Stop relying on this sample. Confirm the release and expected genesis in the [README](README.md). |
 | `halt` with `Finalized block and parent do not match.` | Record both slots, both block heights and the hashes if available. Check the same slot again with `--slot` and preserve any disagreement. |
+| `HTTP 429` | The endpoint is busy or rate limited. Let live polling back off. For a one-time query, wait before trying again and avoid running several histories in parallel. |
 | `history` query with `reason: unavailable` on stderr | Try a smaller or more recent range. A missing historical parent is insufficient evidence of a skipped slot. |
 | `history` query with `reason: inconsistent` on stderr | Keep the original query and UTC time. Review the data before relying on it. The tool withholds the incomplete chart. |
 

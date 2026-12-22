@@ -1,4 +1,5 @@
 import test from 'node:test'
+import timers from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { blockHistory, historyFailure, GENESIS, MAX_HISTORY, RPC } from '../src/observer.mjs'
@@ -25,6 +26,7 @@ function chain() {
 
 function serve(t, headers = chain(), { tip = 351, blocks = [351], genesis = GENESIS, abort } = {}) {
   const calls = []
+  t.mock.method(timers, 'setTimeout', async (_ms, _value, { signal }) => signal?.throwIfAborted())
   const methods = {
     getGenesisHash: () => genesis, getSlot: () => tip, getBlocks: () => blocks, getBlock: n => headers[n] ?? null
   }
@@ -110,6 +112,28 @@ test('the maximum range reads each header once without vote or transaction reque
   assert.equal(result.links.at(-1).slot, tip)
   assert.equal(calls.length, MAX_HISTORY + 3)
   assert.equal(new Set(calls.slice(2).map(c => c[1])).size, MAX_HISTORY + 1)
+  assert.deepEqual(timers.setTimeout.mock.calls.map(c => c.arguments[0]), Array(MAX_HISTORY).fill(450))
+})
+
+test('cancelling during the header delay stops before the next RPC read', async t => {
+  const controller = new AbortController()
+  const calls = serve(t)
+  timers.setTimeout.mock.mockImplementationOnce(async (_ms, _value, { signal }) => {
+    assert.equal(signal, controller.signal)
+    controller.abort()
+    signal.throwIfAborted()
+  })
+  await assert.rejects(blockHistory(2, {signal:controller.signal}), {name:'AbortError'})
+  assert.equal(timers.setTimeout.mock.callCount(),1)
+  assert.deepEqual(calls.map(c => c[0]),['getGenesisHash','getSlot','getBlock'])
+})
+
+test('a busy gateway is reported without using the server response as a message', async t => {
+  const calls = serve(t)
+  globalThis.fetch.mock.mockImplementationOnce(async () => new Response('ignored', {status:429}))
+  await assert.rejects(blockHistory(2), e => historyFailure(e) === 'unavailable' &&
+    e.message.includes('HTTP 429') && !e.message.includes('ignored'))
+  assert.equal(calls.length,0)
 })
 
 test('bad counts, unsafe slots and pre-cancelled requests make no RPC calls', async t => {
