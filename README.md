@@ -6,6 +6,8 @@ Check which Solana Lean Classic block the public RPC reports as finalized, wheth
 
 Open a terminal in the repository root. No install, API key, wallet or funds are required.
 
+The [operator guide](OPERATIONS.md) covers a first run, bounded logs, error handling and clean restarts.
+
 ```sh
 node bin/sollc-observer.mjs --once
 ```
@@ -40,6 +42,31 @@ On Solana Lean Classic Mainnet, the [block at slot 351](https://solanalean.app/e
 For `--slot 350`, the expected result is `skipped`, with `blockSlot` 351 and `parentSlot` 349. Both a verified block and a verified gap exit with code 0.
 
 The observer searches up to 32 slots from the requested position, bounded by the finalized tip. Empty history, an unavailable parent, a conflicting link or a request beyond the tip exits with code 1. A missing response alone is insufficient to report a skipped slot.
+
+## Plot time between linked blocks
+
+```sh
+node bin/sollc-observer.mjs --history 8
+node bin/sollc-observer.mjs --slot 350 --history 3
+node bin/sollc-observer.mjs --history 3 --slot 350 --json
+```
+
+`--history N` follows 1 to 32 parent links, then prints them oldest first. The newest block defaults to the finalized tip. With `--slot`, the same bounded lookup as the single-slot command finds the block at or immediately after the request. A verified link must span any reported gap. At most N + 1 block headers are read, with an early stop at genesis.
+
+For slot 350 the chart ends at 351. The parent is 349, so one slot was skipped.
+
+```text
+  Slot  Parent  Block time (UTC)      Skipped  Elapsed
+   348     347  2026-12-21T20:54:13Z        0  0s
+   349     348  2026-12-21T20:54:13Z        0  0s
+   351     349  2026-12-21T20:54:15Z        1  2s ||
+```
+
+Each bar represents one second. The chart caps the bars at 20 and always prints the numeric difference. The [RPC block time](https://solana.com/docs/rpc/http/getblock) estimates production time in whole seconds. Two blocks can share a timestamp. A missing timestamp produces `unknown`, while a backward clock produces a negative interval. These estimates cannot measure RPC latency or subsecond performance.
+
+The JSON command emits one `history` event. Its `utc` records when the observer completed the query. Each link includes the two slots, heights, and hashes, along with `skippedSlots`, `blockTimeUtc`, `parentTimeUtc`, and `elapsedSeconds`. Missing times and affected intervals are `null`. The event includes `timeResolutionSeconds`, `requestedSlot`, `requestedLinks`, and `reachedGenesis`.
+
+If a required header is missing or a link fails its checks, the command exits with code 1 and prints no partial chart. The `halt` event on stderr distinguishes `unavailable` history from `inconsistent` evidence. Invalid arguments exit with code 2.
 
 ## What a live sample checks
 

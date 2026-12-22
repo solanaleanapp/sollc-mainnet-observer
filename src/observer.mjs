@@ -36,8 +36,9 @@ async function read(method, params, signal) {
   return data.result
 }
 
-async function linkedBlock(rpc, slot, previous) {
-  const { parentSlot, blockhash, previousBlockhash, blockHeight } = await rpc('getBlock', slot, blockOptions)
+async function linkedBlock(rpc, slot, { previous, header } = {}) {
+  const { parentSlot, blockhash, previousBlockhash, blockHeight, blockTime } =
+    header ?? await rpc('getBlock', slot, blockOptions)
   if (!isSlot(parentSlot) || parentSlot >= slot || !isHash(blockhash) ||
       !isHash(previousBlockhash) || !isSlot(blockHeight)) {
     throw new Mismatch('Invalid finalized block header.')
@@ -51,16 +52,17 @@ async function linkedBlock(rpc, slot, previous) {
       (previous?.slot === parentSlot && previous.blockhash !== parent.blockhash)) {
     throw new Mismatch('Finalized block and parent do not match.')
   }
-  return { parentSlot, blockhash, blockHeight, parent }
+  return { parentSlot, blockhash, blockHeight, blockTime, parent }
 }
 
-/** Inspect a historical link without attributing current vote balances to the past. */
-export async function inspectSlot(slot, signal) {
-  if (!isSlot(slot) || slot === 0) throw RangeError('Expected a positive, safe integer slot.')
-  const rpc = (method, ...params) => read(method, params, signal)
+async function anchor(rpc, slot) {
   if (await rpc('getGenesisHash') !== GENESIS) throw new Mismatch('Mainnet genesis mismatch.')
   const tip = await rpc('getSlot', finalized)
-  if (!isSlot(tip)) throw Error('Invalid finalized slot.')
+  if (!isSlot(tip)) throw new Mismatch('Invalid finalized slot.')
+  if (slot === undefined) {
+    if (tip === 0) throw Error('No finalized link at the genesis slot.')
+    return tip
+  }
   if (slot > tip) throw Error('Slot ' + slot + ' is newer than the finalized tip ' + tip + '.')
 
   // A missing block can also mean incomplete history. Only a checked parent
@@ -69,10 +71,17 @@ export async function inspectSlot(slot, signal) {
   const available = await rpc('getBlocks', slot, end, finalized)
   if (!Array.isArray(available) || available.length > end - slot + 1 ||
       available.some((n, i) => !isSlot(n) || n < slot || n > end || (i > 0 && n <= available[i - 1]))) {
-    throw Error('Invalid finalized block list.')
+    throw new Mismatch('Invalid finalized block list.')
   }
   if (!available.length) throw Error('No finalized block available in slots ' + slot + ' through ' + end + '.')
-  const blockSlot = available[0]
+  return available[0]
+}
+
+/** Inspect a historical link without attributing current vote balances to the past. */
+export async function inspectSlot(slot, signal) {
+  if (!isSlot(slot) || slot === 0) throw RangeError('Expected a positive, safe integer slot.')
+  const rpc = (method, ...params) => read(method, params, signal)
+  const blockSlot = await anchor(rpc, slot)
   const { parentSlot, blockhash, blockHeight, parent } = await linkedBlock(rpc, blockSlot)
   if (parentSlot >= slot) throw new Mismatch('Block list and parent slot disagree.')
   return {
@@ -82,13 +91,66 @@ export async function inspectSlot(slot, signal) {
   }
 }
 
+export const MAX_HISTORY = 32
+
+function blockUtc(seconds) {
+  if (seconds == null) return null
+  if (!Number.isSafeInteger(seconds) || Math.abs(seconds) > 8_640_000_000_000) {
+    throw new Mismatch('Invalid block timestamp.')
+  }
+  return new Date(seconds * 1000).toISOString().replace('.000Z', 'Z')
+}
+
+/** Read at most count + 1 headers. A missing parent never establishes a gap. */
+export async function blockHistory(count, { slot, signal } = {}) {
+  if (!Number.isInteger(count) || count < 1 || count > MAX_HISTORY) {
+    throw RangeError('Expected between 1 and ' + MAX_HISTORY + ' links.')
+  }
+  if (slot !== undefined && (!isSlot(slot) || slot === 0)) {
+    throw RangeError('Expected a positive, safe integer slot.')
+  }
+  const rpc = (method, ...params) => read(method, params, signal)
+  const start = await anchor(rpc, slot)
+  const links = []
+  const seen = new Set()
+  let cursor = start, header
+  while (links.length < count && cursor > 0) {
+    const { parentSlot, blockhash, blockHeight, blockTime, parent } =
+      await linkedBlock(rpc, cursor, { header })
+    if (!links.length && slot !== undefined && parentSlot >= slot) {
+      throw new Mismatch('Block list and parent slot disagree.')
+    }
+    seen.add(blockhash)
+    if (seen.has(parent.blockhash)) throw new Mismatch('A block hash repeats in the parent chain.')
+    const blockTimeUtc = blockUtc(blockTime)
+    const parentTimeUtc = blockUtc(parent.blockTime)
+    links.push({
+      slot: cursor, parentSlot, blockHeight, parentBlockHeight: parent.blockHeight,
+      blockhash, parentBlockhash: parent.blockhash, skippedSlots: cursor - parentSlot - 1,
+      blockTimeUtc, parentTimeUtc,
+      elapsedSeconds: blockTime == null || parent.blockTime == null ? null : blockTime - parent.blockTime
+    })
+    cursor = parentSlot
+    header = parent
+  }
+  return {
+    type: 'history', utc: utc(), genesis: GENESIS, requestedSlot: slot ?? start, requestedLinks: count,
+    timeResolutionSeconds: 1, reachedGenesis: cursor === 0, links: links.reverse()
+  }
+}
+
+/** Classify errors without inferring that unavailable history was skipped. */
+export function historyFailure(error) {
+  return error instanceof Mismatch ? 'inconsistent' : 'unavailable'
+}
+
 /** Check one finalized block against its actual parent, including skipped slots. */
 export async function sample(previous, signal) {
   const rpc = (method, ...params) => read(method, params, signal)
   if (await rpc('getGenesisHash') !== GENESIS) throw new Mismatch('Mainnet genesis mismatch.')
   const slot = await rpc('getSlot', finalized)
   if (!isSlot(slot) || slot === 0 || slot < previous?.slot) throw Error('Invalid or stale finalized slot')
-  const { parentSlot, blockhash, blockHeight, parent } = await linkedBlock(rpc, slot, previous)
+  const { parentSlot, blockhash, blockHeight, parent } = await linkedBlock(rpc, slot, { previous })
   const { current, delinquent } = await rpc('getVoteAccounts', { ...finalized, keepUnstakedDelinquents: true })
   if (!Array.isArray(current) || !Array.isArray(delinquent)) throw Error('Invalid vote lists')
   const seen = new Set()
