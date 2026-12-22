@@ -18,7 +18,30 @@ node bin/sollc-observer.mjs --json
 
 For a single machine-readable result, combine `--once --json`. Samples go to standard output, diagnostic messages to standard error. All timestamps use UTC.
 
-## What a sample checks
+## Inspect a specific slot
+
+```sh
+node bin/sollc-observer.mjs --slot 351
+node bin/sollc-observer.mjs --slot 350 --json
+```
+
+`--slot N` takes a positive decimal slot number. It runs once and exits. The command checks the same genesis, parent hash and height rules as the live observer. It omits vote counts because the current vote accounts cannot describe past stake.
+
+On Solana Lean Classic Mainnet, the [block at slot 351](https://solanalean.app/explorer?q=351) names [slot 349](https://solanalean.app/explorer?q=349) as its parent. Their heights are 350 and 349 respectively. This is why subtracting one from a slot can point to a slot with no block.
+
+| JSON field | Meaning |
+| --- | --- |
+| `type` | `block` if the slot has a block or `skipped` if a checked parent link spans it |
+| `slot` | Slot requested on the command line |
+| `blockSlot`, `blockHeight`, `blockhash` | Block used for the check |
+| `parentSlot`, `parentBlockHeight`, `parentBlockhash` | Parent referenced by that block |
+| `utc` | Time of the observation in UTC |
+
+For `--slot 350`, the expected result is `skipped`, with `blockSlot` 351 and `parentSlot` 349. Both a verified block and a verified gap exit with code 0.
+
+The observer searches up to 32 slots from the requested position, bounded by the finalized tip. Empty history, an unavailable parent, a conflicting link or a request beyond the tip exits with code 1. A missing response alone is insufficient to report a skipped slot.
+
+## What a live sample checks
 
 1. The endpoint at `https://rpc.solanalean.app` must return the expected Mainnet genesis hash.
 2. The observer requests the latest finalized slot and reads its block and parent. It follows `parentSlot` because slots can be skipped.
@@ -31,7 +54,7 @@ Expected genesis hash
 8v1BASPP7BPrjjbzCxoNKMzoo3JtLK14ErtbWcP8EKoQ
 ```
 
-## Read the result
+## Read a live sample
 
 | Field | Meaning |
 | --- | --- |
