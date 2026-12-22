@@ -1,0 +1,19 @@
+{
+  "name": "sollc-mainnet-observer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Check finalized blocks and vote participation on Solana Lean Classic Mainnet.",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "sollc-observer": "./bin/sollc-observer.mjs"
+  },
+  "exports": "./src/observer.mjs",
+  "scripts": {
+    "start": "node bin/sollc-observer.mjs",
+    "test": "node --test",
+    "check": "node bin/sollc-observer.mjs --once"
+  }
+}

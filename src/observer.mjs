@@ -1,0 +1,111 @@
+export const RPC = 'https://rpc.solanalean.app'
+export const GENESIS = '8v1BASPP7BPrjjbzCxoNKMzoo3JtLK14ErtbWcP8EKoQ'
+export const POLL_MS = 15_000
+
+const finalized = { commitment: 'finalized' }
+const blockOptions = {
+  ...finalized, transactionDetails: 'none', rewards: false, maxSupportedTransactionVersion: 0
+}
+const isHash = value => typeof value === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(value)
+const isSlot = value => Number.isSafeInteger(value) && value >= 0
+const utc = () => new Date().toISOString()
+class Mismatch extends Error {}
+
+async function read(method, params, signal) {
+  signal?.throwIfAborted()
+  const timeout = AbortSignal.timeout(10_000)
+  const response = await fetch(RPC, {
+    method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+  })
+  if (!response.ok) throw Error('RPC unavailable')
+  // Read the original integer token, even above Number.MAX_SAFE_INTEGER.
+  const data = JSON.parse(await response.text(), (name, value, context) => {
+    if (name !== 'activatedStake') return value
+    if (typeof value !== 'number' || !/^\d{1,20}$/.test(context.source)) throw Error('Invalid stake')
+    const stake = BigInt(context.source)
+    if (stake >= 2n ** 64n) throw Error('Invalid stake')
+    return stake
+  })
+  signal?.throwIfAborted()
+  if (data?.jsonrpc !== '2.0' || data.id !== 1 || 'error' in data || data.result == null) {
+    throw Error('Invalid RPC response')
+  }
+  return data.result
+}
+
+/** Check one finalized block against its actual parent, including skipped slots. */
+export async function sample(previous, signal) {
+  const rpc = (method, ...params) => read(method, params, signal)
+  if (await rpc('getGenesisHash') !== GENESIS) throw new Mismatch('Mainnet genesis mismatch.')
+  const slot = await rpc('getSlot', finalized)
+  if (!isSlot(slot) || slot === 0 || slot < previous?.slot) throw Error('Invalid or stale finalized slot')
+  const { parentSlot, blockhash, previousBlockhash, blockHeight } = await rpc('getBlock', slot, blockOptions)
+  if (!isSlot(parentSlot) || parentSlot >= slot || !isHash(blockhash) ||
+      !isHash(previousBlockhash) || !isSlot(blockHeight)) {
+    throw new Mismatch('Invalid finalized block header.')
+  }
+  if (previous?.slot === slot && previous.blockhash !== blockhash) {
+    throw new Mismatch('A finalized block hash changed.')
+  }
+  const parent = await rpc('getBlock', parentSlot, blockOptions)
+  if (!isSlot(parent.blockHeight) || parent.blockHeight + 1 !== blockHeight ||
+      parent.blockhash !== previousBlockhash || parent.blockhash === blockhash ||
+      (previous?.slot === parentSlot && previous.blockhash !== parent.blockhash)) {
+    throw new Mismatch('Finalized block and parent do not match.')
+  }
+  const { current, delinquent } = await rpc('getVoteAccounts', { ...finalized, keepUnstakedDelinquents: true })
+  if (!Array.isArray(current) || !Array.isArray(delinquent)) throw Error('Invalid vote lists')
+  const seen = new Set()
+  let staked = 0, total = 0n
+  for (const { votePubkey, activatedStake } of [...current, ...delinquent]) {
+    if (!isHash(votePubkey) || seen.has(votePubkey) || typeof activatedStake !== 'bigint') {
+      throw Error('Invalid vote account')
+    }
+    seen.add(votePubkey)
+    if (activatedStake > 0n) staked++
+    total += activatedStake
+  }
+  return Object.freeze({
+    type: 'sample', utc: utc(), genesis: GENESIS, slot, parentSlot, blockHeight,
+    blockhash, parentBlockhash: parent.blockhash, unchanged: previous?.slot === slot,
+    current: current.length, delinquent: delinquent.length, staked,
+    effectiveStakeLamports: String(total)
+  })
+}
+
+/** Poll immediately and then after each completed check. Return an idempotent stop function. */
+export function startObserver(report) {
+  const controller = new AbortController()
+  const { signal } = controller
+  let timer, previous, backoff = POLL_MS
+  function stop() {
+    clearTimeout(timer)
+    controller.abort()
+  }
+  async function poll() {
+    let event, delay = POLL_MS
+    try {
+      event = await sample(previous, signal)
+      previous = event
+      backoff = POLL_MS
+    } catch (error) {
+      if (signal.aborted) return
+      if (error instanceof Mismatch) {
+        stop()
+        report({ type: 'halt', utc: utc(), message: error.message })
+        return
+      }
+      delay = backoff
+      backoff = Math.min(backoff * 2, 120_000)
+      event = { type: 'retry', utc: utc(), message: 'RPC data unavailable.', retrySeconds: delay / 1000 }
+    }
+    if (signal.aborted) return
+    report(event)
+    if (!signal.aborted) timer = setTimeout(poll, delay)
+  }
+  poll()
+  return stop
+}
