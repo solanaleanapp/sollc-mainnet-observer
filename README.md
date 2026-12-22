@@ -8,6 +8,8 @@ Open a terminal in the repository root. No install, API key, wallet or funds are
 
 The [operator guide](OPERATIONS.md) covers a first run, bounded logs, error handling and clean restarts.
 
+The separate [offline receipt experiment](experiments/x402/README.md) explores x402 settlement and duplicate requests with synthetic data. The observer CLI never processes payments.
+
 ```sh
 node bin/sollc-observer.mjs --once
 ```
