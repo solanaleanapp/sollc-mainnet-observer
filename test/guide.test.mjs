@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 
 test('the documented logger keeps the latest 240 lines and preserves the last halt', () => {
-  const guide = readFileSync(new URL('../OPERATIONS.md',import.meta.url),'utf8')
+  const guide = readFileSync(new URL('../OPERATIONS.md',import.meta.url),'utf8').replaceAll('\r\n','\n')
   const command = guide.split("node --input-type=module -e '\n")[1].split("\n'\n")[0]
   // Exercise the actual guide example without touching a user's filesystem.
   const bootstrap = `
